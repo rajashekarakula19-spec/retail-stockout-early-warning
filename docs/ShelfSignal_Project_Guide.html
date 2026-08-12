@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ShelfSignal — Project Guide</title>
+  <style>
+    @page { margin: 0.75in; }
+    body {
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: #1a1f36;
+      line-height: 1.45;
+      font-size: 11pt;
+      max-width: 7.5in;
+      margin: 0 auto;
+      padding: 24px;
+    }
+    h1 { font-size: 22pt; color: #1f2a6d; margin: 0 0 6px; }
+    h2 {
+      font-size: 14pt;
+      color: #1f2a6d;
+      border-bottom: 2px solid #1f2a6d;
+      padding-bottom: 4px;
+      margin-top: 28px;
+      page-break-after: avoid;
+    }
+    h3 { font-size: 12pt; color: #2c3a7a; margin-top: 18px; page-break-after: avoid; }
+    .subtitle { color: #4b5563; font-size: 12pt; margin-bottom: 4px; }
+    .meta { color: #6b7280; font-size: 9.5pt; margin-bottom: 24px; }
+    .callout {
+      background: #f0f3ff;
+      border-left: 4px solid #1f2a6d;
+      padding: 10px 14px;
+      margin: 14px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 18px;
+      font-size: 10pt;
+    }
+    th, td {
+      border: 1px solid #d1d5db;
+      padding: 6px 8px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #eef1fb; color: #1f2a6d; }
+    code, .mono {
+      font-family: "SF Mono", Menlo, Consolas, monospace;
+      font-size: 9.5pt;
+      background: #f3f4f6;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    pre {
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      padding: 10px 12px;
+      font-size: 9.5pt;
+      overflow-x: auto;
+      page-break-inside: avoid;
+    }
+    ul { margin: 8px 0 12px 18px; }
+    li { margin-bottom: 4px; }
+    .kpi { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+    .kpi div {
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      padding: 8px 12px;
+      min-width: 140px;
+      background: #fafbff;
+    }
+    .kpi strong { display: block; font-size: 13pt; color: #1f2a6d; }
+    .kpi span { font-size: 8.5pt; color: #6b7280; }
+    .footer {
+      margin-top: 36px;
+      padding-top: 10px;
+      border-top: 1px solid #d1d5db;
+      font-size: 9pt;
+      color: #6b7280;
+    }
+    .page-break { page-break-before: always; }
+  </style>
+</head>
+<body>
+
+  <h1>ShelfSignal</h1>
+  <p class="subtitle">Retail Stockout Early-Warning System — Project Guide</p>
+  <p class="meta">Detailed explanation of what was built, how it works, and how it was evaluated · August 2026</p>
+
+  <div class="callout">
+    <strong>One-line summary:</strong>
+    Predict which store-SKU combinations may stock out soon, explain why, recommend actions, and measure whether alerts arrive early enough to protect revenue.
+  </div>
+
+  <h2>1. Project Purpose</h2>
+  <p>
+    ShelfSignal is an early-warning and decision-support system for retail stockout prevention.
+    It is not only a machine learning model — it is a full pipeline from retail data to actionable dashboard alerts.
+  </p>
+  <p>The goal was to move from:</p>
+  <pre>What already stocked out?</pre>
+  <p>to:</p>
+  <pre>What is likely to stock out soon, where, why, and what should we do?</pre>
+
+  <h3>Why it matters</h3>
+  <ul>
+    <li>Customers cannot buy unavailable products</li>
+    <li>Stores lose revenue</li>
+    <li>Shelf availability becomes unreliable</li>
+    <li>Replenishment teams often react too late</li>
+  </ul>
+
+  <h2>2. Scope and Validation Design</h2>
+  <ul>
+    <li><strong>Training:</strong> 2024 data</li>
+    <li><strong>Future-style testing:</strong> 2025 data</li>
+    <li><strong>Focus:</strong> 10 selected stores</li>
+    <li><strong>Prediction grain:</strong> store + SKU + date (daily)</li>
+    <li><strong>Business check:</strong> Did an alert occur 1–7 days before each real stockout?</li>
+  </ul>
+  <p>
+    This setup is production-like: the model learns from the past and is scored on unseen future dates,
+    instead of randomly mixing dates across years.
+  </p>
+
+  <h2>3. Data Used</h2>
+  <table>
+    <tr><th>Dataset</th><th>Role</th></tr>
+    <tr><td>sales_transactions</td><td>Demand / recent sales</td></tr>
+    <tr><td>inventory_snapshots</td><td>On-hand, shelf, backroom inventory</td></tr>
+    <tr><td>replenishment_logs</td><td>Restock timing and quantity</td></tr>
+    <tr><td>stockout_events</td><td>Labels, durations, root causes, lost revenue</td></tr>
+    <tr><td>products / stores / suppliers</td><td>Item, location, and lead-time context</td></tr>
+    <tr><td>promotions / demand_forecasts / store_layout</td><td>Supporting risk signals</td></tr>
+  </table>
+
+  <h3>PostgreSQL schemas</h3>
+  <table>
+    <tr><th>Schema</th><th>Purpose</th></tr>
+    <tr><td><code>retail_raw</code></td><td>Raw operational business data</td></tr>
+    <tr><td><code>retail_ml</code></td><td>Modeling tables, predictions, metrics, recommendations</td></tr>
+  </table>
+
+  <h2>4. Modeling Approach</h2>
+  <h3>Target</h3>
+  <pre>stockout_next_7d = 1 if a stockout occurs within the next 7 days
+stockout_next_7d = 0 otherwise</pre>
+  <p>Additional horizons considered: 3-day urgent risk and 14-day planning risk.</p>
+
+  <h3>Key features</h3>
+  <ul>
+    <li>Sales last 7 / 14 days, average daily demand</li>
+    <li>Units on hand, shelf inventory, backroom inventory</li>
+    <li>Days of supply</li>
+    <li>Days since last replenishment, recent replenishment quantity</li>
+    <li>Supplier lead time</li>
+    <li>Historical stockout frequency</li>
+    <li>Product category, store format/region, promotion signals</li>
+  </ul>
+
+  <h3>Models</h3>
+  <table>
+    <tr><th>Model</th><th>Purpose</th></tr>
+    <tr><td>Logistic Regression</td><td>Simple baseline / benchmark</td></tr>
+    <tr><td>XGBoost</td><td>Main stockout-risk model (non-linear interactions)</td></tr>
+  </table>
+
+  <h3>Alert thresholds</h3>
+  <p>
+    Thresholds were tuned using recall, precision, F1, PR-AUC, revenue impact, and product-specific behavior.
+    Missing a real stockout is treated as more expensive than investigating an extra alert, so recall is emphasized.
+  </p>
+  <p>Product-aware logic examples:</p>
+  <pre>Fast seller + low days of supply + long lead time  → alert earlier
+Slow seller + enough inventory + short lead time → alert later</pre>
+
+  <h2 class="page-break">5. Evaluation — Does It Work?</h2>
+  <p>The business evaluation asks:</p>
+  <pre>For each real 2025 stockout event,
+was there a prior alert 1–7 days before the stockout date?</pre>
+
+  <h3>Current 10-store portfolio results (dashboard / README)</h3>
+  <div class="kpi">
+    <div><strong>584,571</strong><span>Modeling rows</span></div>
+    <div><strong>291,833</strong><span>2025 scored prediction rows</span></div>
+    <div><strong>800</strong><span>Active store-SKU pairs</span></div>
+    <div><strong>3,888</strong><span>Actual 2025 stockout events</span></div>
+    <div><strong>3,876</strong><span>Events covered by prior alerts</span></div>
+    <div><strong>12</strong><span>Missed events</span></div>
+    <div><strong>$6.25M</strong><span>Revenue covered by prior alerts</span></div>
+    <div><strong>$19.1K</strong><span>Missed revenue</span></div>
+    <div><strong>6.8 days</strong><span>Average warning time</span></div>
+  </div>
+  <p>
+    Total 2025 stockout loss in the demo set: <strong>$6,264,446.53</strong>.
+    Covered revenue by prior alerts: <strong>$6,245,380.68</strong>.
+  </p>
+
+  <h3>Production-style eval definitions</h3>
+  <table>
+    <tr><th>Term</th><th>Definition</th></tr>
+    <tr><td>Train</td><td>2024-01-01 to 2024-06-30</td></tr>
+    <tr><td>Validation / threshold tuning</td><td>2024-07-01 to 2024-12-31</td></tr>
+    <tr><td>Test</td><td>2025-01-01 to 2025-12-31</td></tr>
+    <tr><td>Any prior alert</td><td>Alert in [stockout − lookback, stockout − 1]; lookback = max(7, lead+3) capped at 14</td></tr>
+    <tr><td>Actionable alert</td><td>Any-prior alert AND first alert is at least supplier lead_time days before stockout</td></tr>
+    <tr><td>Protectable revenue</td><td>Sum of estimated lost revenue for events with an actionable prior alert</td></tr>
+    <tr><td>No leakage</td><td>Thresholds frozen on 2024 H2 only</td></tr>
+  </table>
+
+  <h3>Frozen-threshold model on 2025 (example policy: model_frozen_f1)</h3>
+  <table>
+    <tr><th>Metric</th><th>Value</th></tr>
+    <tr><td>PR-AUC (validation)</td><td>0.764</td></tr>
+    <tr><td>PR-AUC (test)</td><td>0.750</td></tr>
+    <tr><td>Frozen F1 threshold</td><td>~0.70</td></tr>
+    <tr><td>Row precision / recall / F1</td><td>0.591 / 0.879 / 0.707</td></tr>
+    <tr><td>Any-prior event coverage</td><td>96.6% (3,754 / 3,888)</td></tr>
+    <tr><td>Actionable event coverage</td><td>63.8%</td></tr>
+    <tr><td>Avg warning days (any prior)</td><td>~8.3 days</td></tr>
+  </table>
+
+  <div class="callout">
+    <strong>Verdict:</strong>
+    On the documented 10-store evaluation, nearly all 2025 stockouts had a prior alert, with most of the associated revenue flagged early.
+    Row-level accuracy alone is not the success criterion — early warning before the event is.
+  </div>
+
+  <h3>Metrics reported on the Results page</h3>
+  <ul>
+    <li>Precision, Recall, Accuracy</li>
+    <li>Successful predictions, false alerts, missed stockouts</li>
+    <li>Revenue covered vs missed by prior alerts</li>
+    <li>Covered / missed root causes and stockout durations</li>
+    <li>Average warning days</li>
+  </ul>
+
+  <h2>6. System Architecture</h2>
+  <pre>Raw retail data
+  → PostgreSQL (retail_raw / retail_ml)
+  → Daily modeling table (store + SKU + date)
+  → Feature engineering
+  → XGBoost stockout model
+  → Daily 2025 risk scores
+  → Prior-alert evaluation (1–7 days before event)
+  → FastAPI backend
+  → React dashboard
+  → Business actions (reorder / expedite / transfer / shelf refill)</pre>
+
+  <h2>7. Dashboard Pages</h2>
+  <table>
+    <tr><th>Page</th><th>Purpose</th></tr>
+    <tr><td>Overview</td><td>Project scope, model objective, data flow, high-level business result</td></tr>
+    <tr><td>Risk Dashboard</td><td>2024/2025 stockout analytics: revenue loss, events, causes, durations, categories</td></tr>
+    <tr><td>Predictions</td><td>Date-window store drill-down with product risk, probability, root cause, recommended action</td></tr>
+    <tr><td>Results</td><td>2025 event-level evaluation: covered/missed revenue, causes, durations</td></tr>
+    <tr><td>Assistant</td><td>Floating chatbot for plain-English explanations of metrics and actions</td></tr>
+  </table>
+
+  <h3>Predictions inventory display</h3>
+  <pre>last known inventory
+- sales since that snapshot
++ replenishment received since that snapshot
+= estimated available quantity</pre>
+  <p>If a stockout event is active on the selected date, displayed quantity is set to zero until restock.</p>
+
+  <h2 class="page-break">8. Tech Stack</h2>
+  <table>
+    <tr><th>Layer</th><th>Tools</th></tr>
+    <tr><td>Data / storage</td><td>CSV, PostgreSQL, SQL, Parquet</td></tr>
+    <tr><td>Machine learning</td><td>Python, pandas, scikit-learn, XGBoost</td></tr>
+    <tr><td>Backend</td><td>FastAPI, Uvicorn</td></tr>
+    <tr><td>Frontend</td><td>React, TypeScript, Vite, Tailwind CSS, Recharts</td></tr>
+    <tr><td>Assistant</td><td>Ollama + simple RAG over project docs / summaries</td></tr>
+    <tr><td>Deploy</td><td>Git, GitHub Actions, GitHub Pages</td></tr>
+  </table>
+
+  <h2>9. What Was Delivered</h2>
+  <ul>
+    <li>PostgreSQL-backed data pipeline</li>
+    <li>Modeling table at store-SKU-date level</li>
+    <li>XGBoost stockout prediction model with Logistic Regression baseline</li>
+    <li>2024 train / 2025 score setup</li>
+    <li>Event-level prior-alert evaluation and revenue analysis</li>
+    <li>Root cause and duration analysis</li>
+    <li>React dashboard with Overview, Risk, Predictions, Results, Assistant</li>
+    <li>Public GitHub Pages deployment with static demo fallback</li>
+    <li>Anonymized 10-store publishable dataset</li>
+    <li>Project documentation (<code>docs/work_summary.md</code>, README, guides)</li>
+  </ul>
+
+  <h2>10. How to Run Locally</h2>
+  <pre># Frontend
+cd frontend
+npm install
+VITE_API_BASE_URL=http://127.0.0.1:8001 npm run dev -- --host 127.0.0.1 --port 5175
+
+# Backend (optional for live DB data)
+DATABASE_URL=postgresql:///retail_stockout \
+  .venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8001
+
+# Open UI
+http://127.0.0.1:5175</pre>
+  <p>
+    Live portfolio dashboard:
+    <span class="mono">https://rajashekarakula19-spec.github.io/retail-stockout-early-warning/</span>
+  </p>
+  <p>
+    GitHub Pages uses static fallback data when no backend is configured.
+    Full RAG answers require local FastAPI + Ollama.
+  </p>
+
+  <h2>11. Key Business Takeaway</h2>
+  <div class="callout">
+    <pre style="margin:0;background:transparent;border:0;padding:0;">Predict early → explain why → recommend action → protect revenue</pre>
+  </div>
+  <p>
+    ShelfSignal shows how machine learning can operate as a practical retail decision-support tool:
+    not just scoring risk, but turning early alerts into operational actions that reduce lost sales.
+  </p>
+
+  <div class="footer">
+    Source docs: docs/work_summary.md · README.md · docs/project_explanation.md · reports/tables/production_eval_results.json<br />
+    Project: ShelfSignal — Retail Stockout Early-Warning System
+  </div>
+
+</body>
+</html>

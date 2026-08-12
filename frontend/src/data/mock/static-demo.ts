@@ -13,7 +13,7 @@ import type {
   YearlyStockoutSummary,
 } from "../../lib/api/types";
 
-export const staticExecutiveSummary: string = "ShelfSignal monitors 10 anonymized demo stores and 578 SKUs. It trains on 2024 patterns, scores daily 2025 stockout risk, and focuses on prior alerts that can protect revenue before shelf availability fails.";
+export const staticExecutiveSummary: string = "ShelfSignal retrospectively evaluates daily stockout alerts for 10 anonymized demo stores. It separates 2024 training and threshold selection from the 2025 test and reports alert workload plus lead-time-aware event coverage; it does not claim realized savings.";
 
 export const staticKpis: KpiSummary = {
   "storesAtRisk": 10,
@@ -1723,27 +1723,35 @@ export const staticResults2025: Results2025Summary = {
   "matrix": {
     "year": 2025,
     "storeCount": 10,
-    "rowsChecked": 291833,
-    "predictedStockouts": 41421,
-    "actualStockouts": 42394,
-    "successfulPredictions": 41421,
-    "falseAlerts": 54318,
-    "missedStockouts": 973,
-    "correctNoAlerts": 195121,
-    "precision": 0.4329,
-    "recall": 0.9768,
-    "accuracy": 0.8106
+    "rowsChecked": 286395,
+    "predictedStockouts": 35626,
+    "actualStockouts": 24122,
+    "successfulPredictions": 21243,
+    "falseAlerts": 14383,
+    "missedStockouts": 2879,
+    "correctNoAlerts": 247890,
+    "precision": 0.5962779992140571,
+    "recall": 0.8806483707818589,
+    "accuracy": 0.9397266013722306
   },
   "stockoutEvents": 3888,
-  "coveredEvents": 3876,
-  "missedEvents": 12,
-  "noPriorScoredEvents": 8,
-  "averageWarningDays": 6.8,
+  "coveredEvents": 3743,
+  "missedEvents": 145,
+  "noPriorScoredEvents": 0,
+  "averageWarningDays": 8.281325140261822,
   "estimatedRevenueAtRisk": 6264446.53,
-  "estimatedRevenueProtected": 6245380.68,
-  "estimatedRevenueMissed": 19065.85,
-  "coverageRate": 0.9969,
-  "revenueCoverageRate": 0.997,
+  "estimatedRevenueProtected": 6091833.660000014,
+  "estimatedRevenueMissed": 172612.86999998614,
+  "coverageRate": 0.9627057613168725,
+  "revenueCoverageRate": 0.9724455017038004,
+  "actionableCoveredEvents": 2490,
+  "actionableCoverageRate": 0.6404320987654321,
+  "tooLateEvents": 1398,
+  "leadTimeProtectableRevenue": 3586575.8300000136,
+  "averageActionableWarningDays": 8.888755020080321,
+  "evaluationPolicy": "model_frozen_f1",
+  "datasetLabel": "10 anonymized demo stores",
+  "isRetrospective": true,
   "coveredCauses": [
     {
       "cause": "Demand spike",
@@ -13680,4 +13688,3 @@ export const staticStorePredictions: StorePredictionGroup[] = [
     ]
   }
 ];
-

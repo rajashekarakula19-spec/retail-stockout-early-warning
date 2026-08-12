@@ -264,6 +264,14 @@ export interface Results2025Summary {
   coveredDurations: ResultBreakdownItem[];
   missedDurations: ResultBreakdownItem[];
   missedStockouts: MissedStockoutDetail[];
+  actionableCoveredEvents?: number;
+  actionableCoverageRate?: number;
+  tooLateEvents?: number;
+  leadTimeProtectableRevenue?: number;
+  averageActionableWarningDays?: number;
+  evaluationPolicy?: string;
+  datasetLabel?: string;
+  isRetrospective?: boolean;
 }
 
 export interface StorePredictionGroup {

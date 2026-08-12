@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, Target } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { getResults2025, getThresholdTuning2025 } from "../lib/api/stockout-api";
+import { getResults2025 } from "../lib/api/stockout-api";
 import type { MissedStockoutDetail, ResultBreakdownItem, Results2025Summary, ThresholdTuningSummary } from "../lib/api/types";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/Card";
 import { currency, percent } from "../lib/utils";
@@ -314,11 +314,9 @@ function ThresholdTuningCard({ tuning }: { tuning: ThresholdTuningSummary }) {
 
 export function ResultsPage() {
   const [results, setResults] = useState<Results2025Summary | null>(null);
-  const [thresholdTuning, setThresholdTuning] = useState<ThresholdTuningSummary | null>(null);
 
   useEffect(() => {
     void getResults2025(10).then(setResults);
-    void getThresholdTuning2025(10).then(setThresholdTuning);
   }, []);
 
   if (!results) {
@@ -331,17 +329,43 @@ export function ResultsPage() {
     <div className="space-y-6">
       <section className="rounded-xl border border-border bg-card p-6 shadow-elegant">
         <p className="text-sm font-bold uppercase tracking-wide text-accent-warm">Results</p>
-        <h1 className="mt-2 text-3xl font-black tracking-tight text-foreground">2025 10-Store Event-Level Results</h1>
+        <h1 className="mt-2 text-3xl font-black tracking-tight text-foreground">2025 retrospective test results</h1>
         <p className="mt-3 max-w-4xl text-muted-foreground">
-          Full-year 2025 business coverage for the same 10 selected stores. Each actual stockout event is counted once, then checked for a prior alert in the 1-7 days before the stockout date.
+          An XGBoost model trained on purged 2024 H1 data uses a threshold selected only on purged 2024 H2 data.
+          The untouched 2025 period is evaluated on 10 anonymized demo stores. This is a backtest, not a live intervention study.
         </p>
       </section>
 
       <section className="grid gap-4 md:grid-cols-4">
         <MetricCard label="Total 2025 stockout loss" value={currency(results.estimatedRevenueAtRisk)} detail={`${results.stockoutEvents.toLocaleString()} actual stockout events`} />
-        <MetricCard label="Revenue covered by prior alerts" value={currency(results.estimatedRevenueProtected)} detail={`${percent(results.revenueCoverageRate)} of 2025 stockout revenue`} tone="green" />
-        <MetricCard label="Missed stockout revenue" value={currency(results.estimatedRevenueMissed)} detail={`${results.missedEvents.toLocaleString()} events without a prior alert`} tone="rose" />
+        <MetricCard
+          label="Loss associated with a prior alert"
+          value={currency(results.estimatedRevenueProtected)}
+          detail={`${percent(results.revenueCoverageRate)} had a warning; this is not realized savings`}
+          tone="green"
+        />
+        <MetricCard label="Loss without a prior alert" value={currency(results.estimatedRevenueMissed)} detail={`${results.missedEvents.toLocaleString()} events had no warning`} tone="rose" />
         <MetricCard label="Average warning time" value={`${results.averageWarningDays.toFixed(1)} days`} detail={`${results.coveredEvents.toLocaleString()} events had prior alerts`} />
+      </section>
+
+      <section className="grid gap-4 md:grid-cols-3">
+        <MetricCard
+          label="Events with any prior alert"
+          value={results.coveredEvents.toLocaleString()}
+          detail={`${percent(results.coverageRate)} primary event coverage`}
+          tone="green"
+        />
+        <MetricCard
+          label="Lead-time actionable events"
+          value={(results.actionableCoveredEvents ?? results.coveredEvents).toLocaleString()}
+          detail={`${percent(results.actionableCoverageRate ?? results.coverageRate)} alerted at least supplier lead-time days ahead`}
+          tone="green"
+        />
+        <MetricCard
+          label="Loss associated with actionable alerts"
+          value={currency(results.leadTimeProtectableRevenue ?? results.estimatedRevenueProtected)}
+          detail={`${(results.tooLateEvents ?? 0).toLocaleString()} events were too late or had no alert`}
+        />
       </section>
 
       <Card>
@@ -392,42 +416,33 @@ export function ResultsPage() {
       </Card>
 
       <section className="grid gap-4 md:grid-cols-3">
-        <MetricCard label="Covered stockout events" value={results.coveredEvents.toLocaleString()} detail={`${percent(results.coverageRate)} event-level coverage`} tone="green" />
-        <MetricCard label="Missed stockout events" value={results.missedEvents.toLocaleString()} detail={`${results.noPriorScoredEvents.toLocaleString()} had no prior scored row`} tone="rose" />
+        <MetricCard label="Events with prior alert" value={results.coveredEvents.toLocaleString()} detail={`${percent(results.coverageRate)} event-level coverage`} tone="green" />
+        <MetricCard label="Events without an alert" value={results.missedEvents.toLocaleString()} detail="No frozen-policy alert in the event lookback window" tone="rose" />
         <MetricCard label="Total event revenue at risk" value={currency(results.estimatedRevenueAtRisk)} detail="Actual 2025 stockout events for 10 stores" />
       </section>
-
-      {thresholdTuning ? <ThresholdTuningCard tuning={thresholdTuning} /> : null}
-
-      <section className="grid gap-5 lg:grid-cols-2">
-        <PieBreakdownChart title="Stockout causes covered by alerts" data={results.coveredCauses} keyName="cause" />
-        <PieBreakdownChart title="Missed stockout causes" data={results.missedCauses} keyName="cause" />
-        <BreakdownChart title="Stockout durations covered by alerts" data={results.coveredDurations} keyName="bucket" />
-        <BreakdownChart title="Missed stockout durations" data={results.missedDurations} keyName="bucket" />
-      </section>
-
-      <MissedStockoutTable rows={results.missedStockouts} />
 
       <section className="grid gap-4 rounded-xl border border-border bg-card p-5 shadow-elegant md:grid-cols-3">
         <div className="flex items-start gap-3">
           <CheckCircle2 className="mt-1 h-5 w-5 text-emerald-600" />
           <div>
-            <p className="font-black text-foreground">Revenue covered is estimated</p>
-            <p className="text-sm text-muted-foreground">It means a prior alert existed before the actual stockout, so the loss was actionable if the business responded.</p>
+            <p className="font-black text-foreground">No savings claim</p>
+            <p className="text-sm text-muted-foreground">
+              Dollar values are historical losses grouped by alert status. No action was observed and no avoided revenue was measured.
+            </p>
           </div>
         </div>
         <div className="flex items-start gap-3">
           <Target className="mt-1 h-5 w-5 text-brand" />
           <div>
-            <p className="font-black text-foreground">Covered causes</p>
-            <p className="text-sm text-muted-foreground">These are actual root causes where the system raised an alert in the previous 7 days.</p>
+            <p className="font-black text-foreground">Frozen policy</p>
+            <p className="text-sm text-muted-foreground">The alert threshold was selected on 2024 H2 and frozen before the 2025 test.</p>
           </div>
         </div>
         <div className="flex items-start gap-3">
           <AlertTriangle className="mt-1 h-5 w-5 text-amber-600" />
           <div>
-            <p className="font-black text-foreground">Missed charts</p>
-            <p className="text-sm text-muted-foreground">These show where the model needs improvement: causes and durations that did not get a prior alert.</p>
+            <p className="font-black text-foreground">Scope limitation</p>
+            <p className="text-sm text-muted-foreground">Results cover 10 anonymized demo stores and do not establish performance at other retailers or stores.</p>
           </div>
         </div>
       </section>

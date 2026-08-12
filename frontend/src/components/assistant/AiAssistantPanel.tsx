@@ -7,7 +7,7 @@ import { AiAssistantMessage, AiAssistantTypingMessage } from "./AiAssistantMessa
 import { useAiAssistant } from "./AiAssistantProvider";
 
 const suggestedQuestions = [
-  "How is revenue protected calculated?",
+  "What do the historical loss metrics mean?",
   "Why did this product get a critical alert?",
   "How many days before stockout can we warn?",
   "Which features drive stockout risk?",

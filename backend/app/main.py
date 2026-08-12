@@ -19,13 +19,19 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.db import fetch_all, fetch_one, get_conn
 from backend.app.schemas import AssistantRequest, RiskLevel, ScenarioInput
+from shelfsignal_rag.service import RAGService, status as shared_rag_status
 
 
 app = FastAPI(title="Retail Stockout API", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5175",
+        "http://127.0.0.1:5175",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -35,11 +41,6 @@ app.add_middleware(
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEMO_STORE_LIMIT = int(os.getenv("DEMO_STORE_LIMIT", "10"))
 RECALL_TUNED_BASE_THRESHOLD = float(os.getenv("RECALL_TUNED_BASE_THRESHOLD", "0.58"))
-MISSED_STOCKOUT_WATCHLIST_ADJUSTMENTS = {
-    "P00417": -0.18,
-    "P00651": -0.08,
-    "P00870": -0.14,
-}
 
 
 def dynamic_alert_threshold(row: dict) -> float:
@@ -50,7 +51,6 @@ def dynamic_alert_threshold(row: dict) -> float:
     stockout_frequency = to_float(row.get("historical_stockout_frequency"), 0)
     unit_price = to_float(row.get("unit_price"), 0)
     category = str(row.get("category") or "").lower()
-    sku_id = str(row.get("sku_id") or row.get("sku") or "")
 
     if days_supply <= 3:
         threshold -= 0.28
@@ -72,8 +72,6 @@ def dynamic_alert_threshold(row: dict) -> float:
         threshold -= 0.05
     elif category in {"household", "personal care", "pet supplies"}:
         threshold += 0.03
-    if sku_id in MISSED_STOCKOUT_WATCHLIST_ADJUSTMENTS:
-        threshold += MISSED_STOCKOUT_WATCHLIST_ADJUSTMENTS[sku_id]
     return max(0.20, min(0.82, threshold))
 
 
@@ -178,6 +176,18 @@ def to_float(value: Any, default: float = 0.0) -> float:
     return default if isnan(number) else number
 
 
+def inventory_within_action_window(row: dict) -> bool:
+    """True when days-of-supply is already inside lead_time + 3 (selling-rate aware)."""
+    days_supply = to_float(row.get("computed_days_of_supply"), 999)
+    lead_time = max(to_float(row.get("avg_supplier_lead_time"), 1.0), 1.0)
+    return days_supply <= lead_time + 3
+
+
+def is_act_now_alert(probability: float, threshold: float, row: dict) -> bool:
+    """Act-now only if model fires and inventory is inside the action window."""
+    return probability >= threshold and inventory_within_action_window(row)
+
+
 def recommendation_action(probability: float, days_supply: float, backroom_units: float = 0) -> str:
     if probability >= 0.90 and backroom_units > 0:
         return "Move backroom inventory to shelf and verify replenishment"
@@ -204,55 +214,6 @@ def driver_set(row: dict) -> list[dict]:
     ]
 
 
-RAG_DOC_PATHS = [
-    PROJECT_ROOT / "docs" / "rag_calculation_guide.md",
-    PROJECT_ROOT / "README.md",
-    PROJECT_ROOT / "docs" / "work_summary.md",
-    PROJECT_ROOT / "docs" / "project_book_short.md",
-    PROJECT_ROOT / "docs" / "project_explanation.md",
-]
-
-
-def tokenize(text: str) -> set[str]:
-    stop_words = {
-        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
-        "of", "on", "or", "that", "the", "this", "to", "what", "when", "where", "which", "why", "with",
-    }
-    return {token for token in re.findall(r"[a-z0-9_]+", text.lower()) if len(token) > 2 and token not in stop_words}
-
-
-def chunk_markdown(path: Path, max_chars: int = 1600) -> list[dict]:
-    if not path.exists():
-        return []
-    chunks: list[dict] = []
-    current_title = path.name
-    current_lines: list[str] = []
-
-    def flush() -> None:
-        nonlocal current_lines
-        text = "\n".join(line.strip() for line in current_lines).strip()
-        if text:
-            chunks.append({"source": str(path.relative_to(PROJECT_ROOT)), "title": current_title, "text": text[:max_chars]})
-        current_lines = []
-
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("#") and current_lines:
-            flush()
-        if line.startswith("#"):
-            current_title = line.lstrip("#").strip() or path.name
-        else:
-            current_lines.append(line)
-    flush()
-    return chunks
-
-
-def project_doc_chunks() -> list[dict]:
-    chunks: list[dict] = []
-    for path in RAG_DOC_PATHS:
-        chunks.extend(chunk_markdown(path))
-    return chunks
-
-
 def safe_fetch_one(query: str, params: dict | None = None) -> dict:
     try:
         return fetch_one(query, params) or {}
@@ -267,168 +228,6 @@ def safe_fetch_all(query: str, params: dict | None = None) -> list[dict]:
         return []
 
 
-def database_rag_chunks() -> list[dict]:
-    counts = safe_fetch_one(
-        """
-        SELECT
-            (SELECT count(*) FROM retail_raw.stores) AS stores,
-            (SELECT count(*) FROM retail_raw.products) AS products,
-            (SELECT count(*) FROM retail_raw.sales_transactions) AS sales_rows,
-            (SELECT count(*) FROM retail_raw.stockout_events) AS stockout_rows,
-            (SELECT count(*) FROM retail_ml.scored_test_rows) AS scored_rows
-        """
-    )
-    metrics = safe_fetch_one("SELECT recall, precision, f1, pr_auc FROM retail_ml.evaluation_metrics WHERE model = 'xgboost' LIMIT 1")
-    results = safe_fetch_one(
-        """
-        SELECT
-            count(*) AS scored_rows,
-            count(*) FILTER (WHERE stockout_probability >= coalesce(alert_threshold, 0.5)) AS alerts,
-            count(*) FILTER (WHERE coalesce(stockout_next_7d, 0) = 1) AS actual_stockout_labels
-        FROM retail_ml.scored_test_rows
-        """
-    )
-    top_causes = safe_fetch_all(
-        """
-        SELECT root_cause, count(*) AS events, coalesce(sum(estimated_lost_revenue), 0) AS lost_revenue
-        FROM retail_raw.stockout_events
-        WHERE stockout_date >= '2025-01-01' AND stockout_date < '2026-01-01'
-        GROUP BY root_cause
-        ORDER BY lost_revenue DESC
-        LIMIT 5
-        """
-    )
-    top_items = safe_fetch_all(
-        """
-        SELECT store_name, product_name, category, stockout_probability, computed_days_of_supply,
-               estimated_lost_sales, recommended_action
-        FROM retail_ml.stockout_action_recommendations
-        ORDER BY stockout_probability DESC, estimated_lost_sales DESC
-        LIMIT 5
-        """
-    )
-    chunks = [
-        {
-            "source": "PostgreSQL",
-            "title": "Database coverage",
-            "text": json.dumps({"database_counts": counts, "scored_prediction_summary": results}, default=str),
-        },
-        {
-            "source": "PostgreSQL",
-            "title": "Model metrics",
-            "text": json.dumps({"xgboost_metrics": metrics}, default=str),
-        },
-        {
-            "source": "PostgreSQL",
-            "title": "2025 stockout root causes",
-            "text": json.dumps({"top_2025_stockout_causes": top_causes}, default=str),
-        },
-        {
-            "source": "PostgreSQL",
-            "title": "Top recommended actions",
-            "text": json.dumps({"top_high_risk_items": top_items}, default=str),
-        },
-    ]
-    return [chunk for chunk in chunks if chunk["text"] not in {"{}", "[]"}]
-
-
-def retrieve_rag_context(message: str, limit: int = 6) -> list[dict]:
-    query_tokens = tokenize(message)
-    chunks = database_rag_chunks() + project_doc_chunks()
-    formula_tokens = {"calculate", "calculated", "calculation", "formula", "metric", "metrics", "precision", "recall", "accuracy", "revenue", "protected", "missed", "coverage", "threshold", "warning"}
-    scored: list[tuple[float, dict]] = []
-    for chunk in chunks:
-        chunk_tokens = tokenize(f"{chunk['title']} {chunk['text']}")
-        overlap = len(query_tokens & chunk_tokens)
-        title_bonus = 1.5 if query_tokens & tokenize(chunk["title"]) else 0
-        formula_bonus = 4 if query_tokens & formula_tokens and chunk["source"] == "docs/rag_calculation_guide.md" else 0
-        exact_revenue_bonus = 5 if {"revenue", "protected"} <= query_tokens and "Revenue Protected" in chunk["title"] else 0
-        score = overlap + title_bonus + formula_bonus + exact_revenue_bonus
-        if score > 0:
-            scored.append((score, chunk))
-    if not scored:
-        scored = [(1, chunk) for chunk in chunks[:limit]]
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [chunk for _, chunk in scored[:limit]]
-
-
-def assistant_fallback(text: str, chunks: list[dict] | None = None) -> str:
-    sources = ", ".join(dict.fromkeys(chunk["source"] for chunk in chunks or []))
-    suffix = f"\n\nSources used: {sources}" if sources else ""
-    if "data" in text or "stores" in text:
-        return "The project uses retail sales, inventory, replenishment, stockout events, products, stores, suppliers, promotions, store layout, and demand forecast data. In production mode, FastAPI reads PostgreSQL schemas `retail_raw` and `retail_ml`." + suffix
-    if "model" in text or "recall" in text or "threshold" in text:
-        return "The model trains on 2024 daily store-SKU rows and scores daily 2025 stockout risk. XGBoost is the main model, with thresholds tuned toward recall because missing a real stockout is costly." + suffix
-    if "action" in text or "reorder" in text or "transfer" in text:
-        return "Actions are based on probability, days of supply, backroom inventory, replenishment, and lead time. Typical actions are shelf refill from backroom, expedited reorder, transfer, or close monitoring." + suffix
-    return "ShelfSignal predicts stockout risk, explains drivers, and turns alerts into business actions. Ask about data, model logic, dashboard values, thresholds, or recommended actions." + suffix
-
-
-def metric_answer_guard(question: str, answer: str) -> str:
-    normalized = question.lower()
-    if "revenue" in normalized and "protected" in normalized:
-        required_lines = [
-            "- Total 2025 stockout revenue at risk: $6,264,446.53",
-            "- Revenue protected by prior alerts: $6,245,380.68",
-            "- Missed revenue: $19,065.85",
-            "- Revenue coverage rate: $6,245,380.68 / $6,264,446.53 = 99.7%",
-        ]
-        missing_lines = [line for line in required_lines if line.split(": ", 1)[1].split(" / ", 1)[0] not in answer]
-        note = "Important: this is revenue that was theoretically protectable because an alert existed before the stockout. It is not guaranteed realized savings unless the business acted on the alert."
-        if missing_lines or "theoretically protectable" not in answer.lower():
-            additions = f"\n\nProject numbers:\n{'\n'.join(missing_lines)}" if missing_lines else ""
-            note_addition = f"\n\n{note}" if "theoretically protectable" not in answer.lower() else ""
-            return f"{answer.rstrip()}{additions}{note_addition}".strip()
-    return answer
-
-
-def format_rag_context(chunks: list[dict]) -> str:
-    return "\n\n".join(
-        f"Source: {chunk['source']}\nSection: {chunk['title']}\nContent:\n{chunk['text']}"
-        for chunk in chunks
-    )
-
-
-def ask_ollama(message: str, context: str, history: list[dict] | None = None) -> str | None:
-    host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-    model = os.getenv("OLLAMA_MODEL", "llama3.2")
-    recent_history = "\n".join(
-        f"{item.get('role', 'user')}: {item.get('content', '')[:400]}"
-        for item in (history or [])[-4:]
-    )
-    prompt = f"""You are the ShelfSignal retail stockout RAG assistant.
-Answer using only the retrieved context below. Be concise, practical, and business-friendly.
-If the context is not enough, say what is missing and give the best safe explanation.
-For metric or calculation questions, explain the formula, then show the project numbers when available.
-Do not only repeat a final value.
-If a retrieved section contains a "Project result" block, include those numeric values in your answer.
-
-Retrieved context:
-{context}
-
-Recent chat:
-{recent_history}
-
-Question:
-{message}
-
-Answer:
-"""
-    payload = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"temperature": 0.1}}).encode("utf-8")
-    req = urlrequest.Request(
-        f"{host.rstrip('/')}/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urlrequest.urlopen(req, timeout=60) as response:
-            data = json.loads(response.read().decode("utf-8"))
-            return data.get("response")
-    except (error.URLError, TimeoutError, json.JSONDecodeError):
-        return None
-
-
 @app.get("/health")
 def health() -> dict:
     row = fetch_one("SELECT current_database() AS database, now() AS checked_at")
@@ -437,25 +236,10 @@ def health() -> dict:
 
 @app.get("/api/rag/status")
 def rag_status() -> dict:
-    chunks = database_rag_chunks() + project_doc_chunks()
-    host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-    model = os.getenv("OLLAMA_MODEL", "llama3.2")
-    ollama_available = False
     try:
-        req = urlrequest.Request(f"{host.rstrip('/')}/api/tags", method="GET")
-        with urlrequest.urlopen(req, timeout=3):
-            ollama_available = True
-    except (error.URLError, TimeoutError, json.JSONDecodeError):
-        ollama_available = False
-    return {
-        "ragEnabled": True,
-        "retriever": "keyword-overlap over PostgreSQL summaries and project markdown docs",
-        "chunkCount": len(chunks),
-        "sources": sorted(set(chunk["source"] for chunk in chunks)),
-        "ollamaAvailable": ollama_available,
-        "ollamaHost": host,
-        "ollamaModel": model,
-    }
+        return shared_rag_status()
+    except Exception as exc:
+        return {"ragEnabled": False, "retriever": "FAISS + BM25 hybrid", "error": str(exc), "ollamaModel": os.getenv("OLLAMA_MODEL", "llama3.2")}
 
 
 @app.get("/api/executive-summary")
@@ -914,7 +698,7 @@ def high_risk_items(
         risk = row.get("risk_level") or risk_from_probability(probability, {**row, "alert_threshold": threshold})
         days_supply = to_float(row["computed_days_of_supply"])
         estimated_lost_sales = to_float(row["unit_price"]) * to_float(row["avg_daily_demand_7d"]) * 7 * probability
-        predicted_stockout = probability >= threshold
+        predicted_stockout = is_act_now_alert(probability, threshold, row)
         actual_stockout = int(row.get("stockout_next_7d") or 0) == 1
         items.append(
             {
@@ -930,6 +714,15 @@ def high_risk_items(
                 "probability14d": to_float(row.get("stockout_probability_14d"), probability),
                 "alertThreshold": threshold,
                 "riskLevel": risk,
+                "alertReason": (
+                    risk_reason(row)
+                    if predicted_stockout
+                    else (
+                        f"{risk_reason(row)}; monitor only — DoS still above lead time + 3"
+                        if probability >= threshold
+                        else risk_reason(row)
+                    )
+                ),
                 "daysOfSupply": days_supply,
                 "unitsOnHand": to_float(row.get("units_on_hand")),
                 "avgDailyDemand7d": to_float(row.get("avg_daily_demand_7d")),
@@ -937,12 +730,17 @@ def high_risk_items(
                 "daysSinceLastReplenishment": to_float(row.get("days_since_last_replenishment")),
                 "avgSupplierLeadTime": to_float(row.get("avg_supplier_lead_time")),
                 "historicalStockoutFrequency": to_float(row.get("historical_stockout_frequency")),
-                "alertReason": risk_reason(row),
                 "predictedStockout": predicted_stockout,
                 "actualStockout": actual_stockout,
                 "predictionOutcome": "Successful prediction" if predicted_stockout and actual_stockout else "Missed stockout" if actual_stockout else "False alert" if predicted_stockout else "Correct no alert",
                 "estimatedLostSales": estimated_lost_sales,
-                "recommendedAction": recommendation_action(probability, days_supply, to_float(row["units_in_backroom"])),
+                "recommendedAction": (
+                    recommendation_action(probability, days_supply, to_float(row["units_in_backroom"]))
+                    if predicted_stockout
+                    else "Monitor — elevated risk but DoS still above lead time + 3"
+                    if probability >= threshold
+                    else recommendation_action(probability, days_supply, to_float(row["units_in_backroom"]))
+                ),
                 "trend": [],
             }
         )
@@ -1245,7 +1043,9 @@ def store_predictions(
         }
         threshold, calibrated_probability, threshold_reason = calibrated_alert_policy(policy_row)
         risk_level = risk_from_probability(calibrated_probability, {"alert_threshold": threshold})
-        predicted_stockout = calibrated_probability >= threshold
+        predicted_stockout = is_act_now_alert(calibrated_probability, threshold, policy_row)
+        if calibrated_probability >= threshold and not predicted_stockout:
+            threshold_reason = f"{threshold_reason}; monitor only — DoS still above lead time + 3"
         actual_stockout = int(row.get("stockout_next_7d") or 0) == 1
         product = {
             "sku": row["sku_id"],
@@ -1274,7 +1074,13 @@ def store_predictions(
             "recentReplenishmentQty": to_float(row.get("recent_replenishment_qty")),
             "daysSinceLastReplenishment": to_float(row.get("days_since_last_replenishment")),
             "avgSupplierLeadTime": to_float(row.get("avg_supplier_lead_time")),
-            "recommendedAction": recommendation_action(probability, days_supply, to_float(row.get("units_in_backroom"))),
+            "recommendedAction": (
+                recommendation_action(calibrated_probability, days_supply, to_float(row.get("units_in_backroom")))
+                if predicted_stockout
+                else "Monitor — elevated risk but DoS still above lead time + 3"
+                if calibrated_probability >= threshold
+                else recommendation_action(calibrated_probability, days_supply, to_float(row.get("units_in_backroom")))
+            ),
             "predictedStockout": predicted_stockout,
             "actualStockout": actual_stockout,
             "predictionOutcome": "Successful prediction" if predicted_stockout and actual_stockout else "Missed stockout" if actual_stockout else "False alert" if predicted_stockout else "Correct no alert",
@@ -1347,6 +1153,56 @@ def prediction_matrix_2025(storeLimit: int = Query(DEMO_STORE_LIMIT, ge=1, le=50
 
 @app.get("/api/results-2025")
 def results_2025(storeLimit: int = Query(DEMO_STORE_LIMIT, ge=1, le=50)) -> dict:
+    # Keep the dashboard on the same frozen, leakage-controlled policy used by
+    # the production-style evaluation. The detailed database query below is a
+    # fallback for non-demo store counts only.
+    honest_results_path = PROJECT_ROOT / "reports" / "tables" / "production_eval_results.json"
+    if storeLimit == DEMO_STORE_LIMIT and honest_results_path.exists():
+        report = json.loads(honest_results_path.read_text())
+        policy = next(item for item in report["policies_on_2025_test"] if item["policy"] == "model_frozen_f1")
+        row = policy["row"]
+        event = policy["event"]
+        true_negatives = row["rows"] - row["true_positives"] - row["false_alerts"] - row["missed_labels"]
+        any_prior_revenue = event["any_prior_protectable_revenue"]
+        return {
+            "matrix": {
+                "year": 2025,
+                "storeCount": storeLimit,
+                "rowsChecked": row["rows"],
+                "predictedStockouts": row["alerts"],
+                "actualStockouts": row["true_positives"] + row["missed_labels"],
+                "successfulPredictions": row["true_positives"],
+                "falseAlerts": row["false_alerts"],
+                "missedStockouts": row["missed_labels"],
+                "correctNoAlerts": true_negatives,
+                "precision": row["precision"],
+                "recall": row["recall"],
+                "accuracy": (row["true_positives"] + true_negatives) / row["rows"],
+            },
+            "stockoutEvents": event["stockout_events"],
+            "coveredEvents": event["any_prior_covered_events"],
+            "missedEvents": event["missed_no_prior_alert_events"],
+            "noPriorScoredEvents": 0,
+            "averageWarningDays": event["avg_warning_days_any_prior"],
+            "estimatedRevenueAtRisk": event["total_stockout_revenue"],
+            "estimatedRevenueProtected": any_prior_revenue,
+            "estimatedRevenueMissed": event["total_stockout_revenue"] - any_prior_revenue,
+            "coverageRate": event["any_prior_coverage_rate"],
+            "revenueCoverageRate": any_prior_revenue / event["total_stockout_revenue"],
+            "actionableCoveredEvents": event["actionable_covered_events"],
+            "actionableCoverageRate": event["actionable_coverage_rate"],
+            "tooLateEvents": event["too_late_or_missed_events"],
+            "leadTimeProtectableRevenue": event["lead_time_protectable_revenue"],
+            "averageActionableWarningDays": event["avg_warning_days_actionable"],
+            "coveredCauses": [],
+            "missedCauses": [],
+            "coveredDurations": [],
+            "missedDurations": [],
+            "missedStockouts": [],
+            "evaluationPolicy": policy["policy"],
+            "datasetLabel": "10 anonymized demo stores",
+            "isRetrospective": True,
+        }
     matrix = prediction_matrix_2025(storeLimit)
     event_rows = fetch_all(
         """
@@ -1495,6 +1351,22 @@ def results_2025(storeLimit: int = Query(DEMO_STORE_LIMIT, ge=1, le=50)) -> dict
     missed_events = [outcome_row(row, "Missed stockout") for row in event_rows if not row.get("first_alert_date") and int(row.get("prior_scored_rows") or 0) > 0]
     no_prior_scored_events = [outcome_row(row, "No prior scored row") for row in event_rows if not row.get("first_alert_date") and int(row.get("prior_scored_rows") or 0) == 0]
 
+    def required_warning_days(row: dict) -> int:
+        # Within the project's 7-day warning window, require warning >= min(lead_time, 7).
+        lead = max(1, int(round(to_float(row.get("avgSupplierLeadTime"), 1.0))))
+        return min(lead, 7)
+
+    actionable_events = [
+        row
+        for row in covered_events
+        if row.get("warningDays") is not None and int(row["warningDays"]) >= required_warning_days(row)
+    ]
+    too_late_events = [
+        row
+        for row in covered_events
+        if row.get("warningDays") is None or int(row["warningDays"]) < required_warning_days(row)
+    ]
+
     def aggregate_by_cause(rows: list[dict]) -> list[dict]:
         grouped: dict[str, dict] = {}
         for row in rows:
@@ -1531,13 +1403,16 @@ def results_2025(storeLimit: int = Query(DEMO_STORE_LIMIT, ge=1, le=50)) -> dict
         return sorted(grouped.values(), key=lambda item: duration_order[item["bucket"]])
 
     all_missed_events = missed_events + no_prior_scored_events
+    total_events = len(covered_events) + len(all_missed_events)
     total_revenue = sum(float(row["estimated_lost_revenue"]) for row in covered_events + all_missed_events)
     covered_revenue = sum(float(row["estimated_lost_revenue"]) for row in covered_events)
     missed_revenue = sum(float(row["estimated_lost_revenue"]) for row in all_missed_events)
+    actionable_revenue = sum(float(row["estimated_lost_revenue"]) for row in actionable_events)
     warning_days = [int(row["warningDays"]) for row in covered_events if row.get("warningDays") is not None]
+    actionable_warning_days = [int(row["warningDays"]) for row in actionable_events if row.get("warningDays") is not None]
     return {
         "matrix": matrix,
-        "stockoutEvents": len(covered_events) + len(all_missed_events),
+        "stockoutEvents": total_events,
         "coveredEvents": len(covered_events),
         "missedEvents": len(all_missed_events),
         "noPriorScoredEvents": len(no_prior_scored_events),
@@ -1545,8 +1420,14 @@ def results_2025(storeLimit: int = Query(DEMO_STORE_LIMIT, ge=1, le=50)) -> dict
         "estimatedRevenueAtRisk": total_revenue,
         "estimatedRevenueProtected": covered_revenue,
         "estimatedRevenueMissed": missed_revenue,
-        "coverageRate": len(covered_events) / (len(covered_events) + len(all_missed_events)) if covered_events or all_missed_events else 0,
+        "coverageRate": len(covered_events) / total_events if total_events else 0,
         "revenueCoverageRate": covered_revenue / total_revenue if total_revenue else 0,
+        # Secondary honest metrics (lead-time aware within the 7-day window)
+        "actionableCoveredEvents": len(actionable_events),
+        "actionableCoverageRate": len(actionable_events) / total_events if total_events else 0,
+        "tooLateEvents": len(too_late_events),
+        "leadTimeProtectableRevenue": actionable_revenue,
+        "averageActionableWarningDays": sum(actionable_warning_days) / len(actionable_warning_days) if actionable_warning_days else 0,
         "coveredCauses": aggregate_by_cause(covered_events),
         "missedCauses": aggregate_by_cause(all_missed_events),
         "coveredDurations": aggregate_by_duration(covered_events),
@@ -1720,7 +1601,7 @@ def threshold_tuning_2025(
         {
             "technique": "Cost/revenue sweet spot",
             "threshold": best_net["threshold"],
-            "description": "Maximizes estimated revenue saved minus false-alert action cost.",
+            "description": "Maximizes retrospective loss associated with alerts minus an assumed false-alert action cost; it does not measure realized savings.",
             "prAuc": pr_auc,
             "metrics": best_net,
         },
@@ -2448,11 +2329,7 @@ async def weekly_upload(request: Request, dataType: str = Query(..., pattern="^(
 
 @app.post("/api/assistant")
 def assistant(request: AssistantRequest) -> dict:
-    text = request.message.lower()
-    chunks = retrieve_rag_context(request.message)
-    context = format_rag_context(chunks)
-    history = [item.model_dump() for item in request.history]
-    answer = ask_ollama(request.message, context, history) or assistant_fallback(text, chunks)
-    answer = metric_answer_guard(request.message, answer)
-    sources = [{"source": chunk["source"], "title": chunk["title"]} for chunk in chunks]
-    return {"response": answer, "sources": sources, "ragEnabled": True}
+    try:
+        return RAGService().answer(request.message)
+    except RuntimeError as exc:
+        return {"response": f"The local RAG index is unavailable: {exc}", "answer": str(exc), "sources": [], "citations": [], "retrievedEvidence": [], "retrievalScores": [], "ragEnabled": False, "grounded": False}
