@@ -37,8 +37,8 @@ export function OverviewPage() {
         </Card>
         <Card>
           <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">Revenue coverage</p>
-            <p className="mt-2 text-3xl font-black text-brand">{results ? percent(results.revenueCoverageRate) : "Loading"}</p>
+            <p className="text-sm text-muted-foreground">Lead-time actionable events</p>
+            <p className="mt-2 text-3xl font-black text-brand">{results ? percent(results.actionableCoverageRate ?? 0) : "Loading"}</p>
           </CardContent>
         </Card>
       </div>
@@ -60,14 +60,14 @@ export function OverviewPage() {
                 <CalendarDays className="mt-1 h-5 w-5 shrink-0 text-brand" />
                 <div>
                   <p className="font-black text-foreground">2024 training, 2025 validation</p>
-                  <p className="text-sm leading-6 text-muted-foreground">The model learns from 2024 history and scores every active product daily through 2025.</p>
+                  <p className="text-sm leading-6 text-muted-foreground">The model trains on 2024 H1, selects its threshold on 2024 H2, and is tested retrospectively on 2025.</p>
                 </div>
               </div>
               <div className="flex gap-3">
                 <Bell className="mt-1 h-5 w-5 shrink-0 text-brand" />
                 <div>
                   <p className="font-black text-foreground">Prior-alert evaluation</p>
-                  <p className="text-sm leading-6 text-muted-foreground">Each actual stockout is checked for an alert in the 1-7 days before the stockout date.</p>
+                  <p className="text-sm leading-6 text-muted-foreground">Each event is checked for a prior alert and whether it arrived at least one supplier lead time before the stockout.</p>
                 </div>
               </div>
             </div>
@@ -77,15 +77,20 @@ export function OverviewPage() {
         <Card>
           <CardContent className="p-6">
             <p className="text-sm font-bold uppercase tracking-wide text-accent-warm">2025 event-level result</p>
-            <h2 className="mt-2 text-2xl font-black tracking-tight text-foreground">Business coverage snapshot</h2>
+            <h2 className="mt-2 text-2xl font-black tracking-tight text-foreground">Retrospective coverage snapshot</h2>
             <div className="mt-5 grid gap-3 sm:grid-cols-2">
               <div className="rounded-lg border border-border bg-background p-4">
                 <p className="text-xs font-bold uppercase text-muted-foreground">Stockout loss at risk</p>
                 <p className="mt-1 text-2xl font-black text-foreground">{results ? currency(results.estimatedRevenueAtRisk) : "Loading"}</p>
               </div>
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4">
-                <p className="text-xs font-bold uppercase text-emerald-700">Revenue covered</p>
-                <p className="mt-1 text-2xl font-black text-emerald-900">{results ? percent(results.revenueCoverageRate) : "Loading"}</p>
+                <p className="text-xs font-bold uppercase text-emerald-700">Actionable event coverage</p>
+                <p className="mt-1 text-2xl font-black text-emerald-900">{results ? percent(results.actionableCoverageRate ?? 0) : "Loading"}</p>
+                {results?.actionableCoverageRate != null && (
+                  <p className="mt-1 text-xs font-semibold text-emerald-800">
+                    Backtest only; no realized-savings claim
+                  </p>
+                )}
               </div>
               <div className="rounded-lg border border-border bg-background p-4">
                 <p className="text-xs font-bold uppercase text-muted-foreground">Average warning</p>

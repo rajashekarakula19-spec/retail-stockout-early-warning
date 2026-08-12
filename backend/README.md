@@ -17,27 +17,30 @@ http://localhost:8000/docs
 
 The React frontend reads this API through `VITE_API_BASE_URL`.
 
-## Ollama RAG Assistant
+## Ollama hybrid RAG assistant
 
-The `/api/assistant` endpoint uses a lightweight RAG flow:
+The `/api/assistant` endpoint uses the shared `shelfsignal_rag` package (FAISS semantic retrieval plus BM25 and authority weighting). It reads local project artifacts and does not require PostgreSQL. Build or refresh it with:
+
+```bash
+backend/.venv/bin/python -m shelfsignal_rag.cli build
+```
 
 ```text
 User question
-→ retrieve relevant PostgreSQL summaries and project markdown docs
-→ send retrieved context to Ollama
-→ return a concise business-friendly answer
+→ retrieve local JSON, Markdown, and selected CSV chunks with FAISS + BM25
+→ send only the top evidence to Ollama
+→ validate citations and risky business-impact claims
+→ return a structured grounded response
 ```
 
 It retrieves from:
 
-- PostgreSQL summaries for data coverage, scored rows, model metrics, root causes, and recommended actions
-- `README.md`
+- `reports/tables/production_eval_results.json` (highest authority)
 - `docs/rag_calculation_guide.md`
-- `docs/work_summary.md`
-- `docs/project_book_short.md`
-- `docs/project_explanation.md`
+- current project explanation, metric, SHAP, and recommendation artifacts
+- selected current `README.md` material
 
-`docs/rag_calculation_guide.md` is prioritized for questions about formulas such as revenue protected, missed revenue, precision, recall, warning days, and thresholds.
+`docs/rag_calculation_guide.md` is prioritized for questions about historical loss attribution, actionable coverage, precision, recall, warning days, and thresholds.
 
 Start Ollama:
 
@@ -53,7 +56,7 @@ OLLAMA_HOST=http://localhost:11434
 OLLAMA_MODEL=llama3.2
 ```
 
-If Ollama is offline, the endpoint returns a simple built-in fallback response instead of failing.
+If Ollama is offline, the endpoint returns the retrieved evidence and a clear unavailable message instead of inventing an answer.
 
 Check RAG and Ollama status:
 

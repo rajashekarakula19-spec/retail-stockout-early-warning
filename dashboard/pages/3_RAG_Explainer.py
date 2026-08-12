@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from rag import ask_ollama, build_context
+from rag import ask_ollama, retrieve
 from ui import apply_theme, hero, section
 
 
@@ -44,10 +44,17 @@ question = st.text_area(
 
 if st.button("Ask Ollama"):
     with st.spinner("Retrieving local project context and asking Ollama..."):
-        answer = ask_ollama(question, model=model, host=host)
+        result = ask_ollama(question, model=model, host=host)
     st.subheader("Answer")
-    st.write(answer)
+    st.write(result["answer"])
+    if result["sources"]:
+        with st.expander("Retrieved sources and scores"):
+            for source in result["sources"]:
+                st.markdown(f"- `{source['id']}` — {source['source']} / {source['title']} (score {source['score']:.3f})")
 
 if show_context:
     st.subheader("Retrieved Context")
-    st.text(build_context(question))
+    for item in retrieve(question):
+        with st.expander(f"{item['source']} — {item['heading']} ({item['score']:.3f})"):
+            st.code(item["id"], language=None)
+            st.write(item["text"])

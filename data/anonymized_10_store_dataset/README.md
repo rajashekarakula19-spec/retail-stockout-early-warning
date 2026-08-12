@@ -2,6 +2,10 @@
 
 This folder contains a publishable 10-store subset of the retail stockout data.
 
+## Evaluation scope
+
+Treat this as an anonymized demo dataset for portfolio evaluation. The repository does not provide independent provenance or a live intervention log, so results from it must not be presented as externally validated retailer performance or realized financial savings.
+
 ## Included Files
 
 - `stores.csv`

@@ -46,6 +46,17 @@ import type {
 
 const delay = (ms = 220) => new Promise((resolve) => window.setTimeout(resolve, ms));
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
+const API_TIMEOUT_MS = 1500;
+
+async function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit) {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
 
 function shiftedIsoDate(startDate: string, offsetDays: number) {
   const date = new Date(`${startDate}T00:00:00`);
@@ -104,7 +115,7 @@ function simulateStaticInventory(product: StorePredictionProduct, startDate: str
 
 async function getJson<T>(path: string, fallback: () => Promise<T> | T): Promise<T> {
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`);
+    const response = await fetchWithTimeout(`${API_BASE_URL}${path}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return (await response.json()) as T;
   } catch {
@@ -114,7 +125,7 @@ async function getJson<T>(path: string, fallback: () => Promise<T> | T): Promise
 
 async function postJson<T>(path: string, body: unknown, fallback: () => Promise<T> | T): Promise<T> {
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
+    const response = await fetchWithTimeout(`${API_BASE_URL}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -128,7 +139,7 @@ async function postJson<T>(path: string, body: unknown, fallback: () => Promise<
 
 async function postText<T>(path: string, body: string, fallback: () => Promise<T> | T): Promise<T> {
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
+    const response = await fetchWithTimeout(`${API_BASE_URL}${path}`, {
       method: "POST",
       headers: { "Content-Type": "text/csv" },
       body,
@@ -276,8 +287,10 @@ export async function getPredictionMatrix2025(storeLimit = 10): Promise<Predicti
 }
 
 export async function getResults2025(storeLimit = 10): Promise<Results2025Summary> {
+  if (!import.meta.env.VITE_API_BASE_URL) {
+    return { ...staticResults2025, matrix: { ...staticResults2025.matrix, storeCount: storeLimit } };
+  }
   return getJson<Results2025Summary>(`/api/results-2025?storeLimit=${storeLimit}`, async () => {
-    await delay();
     return { ...staticResults2025, matrix: { ...staticResults2025.matrix, storeCount: storeLimit } };
   });
 }

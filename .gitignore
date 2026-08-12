@@ -20,3 +20,6 @@ reports/tables/data_profile.json
 frontend/node_modules/
 frontend/dist/
 db/load_tmp/
+rag_index/
+reports/rag_evaluation.json
+reports/rag_evaluation.md
